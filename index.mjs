@@ -513,6 +513,42 @@ export const NyroPlugin = async (input, options) => {
           message: `签到成功${Number.isFinite(amount) ? `，获得 $${amount.toFixed(2)} 额度` : ""}`,
         };
       },
+
+      // loader：宿主只认 auth.loader。放在插件顶层会被忽略，请求体里的别名就
+      // 原样发给上游（Nyro-别名-模型 → 404 model_not_found）。
+      // 这里按「前缀-别名-实际模型」反查真实模型名，并把 key 换成该别名对应的那把。
+      async loader(getAuth) {
+        const auth = await getAuth();
+        const keys = Array.isArray(auth?.metadata?.keys) ? auth.metadata.keys : [];
+        const primary = String(auth?.key ?? auth?.apiKey ?? auth?.metadata?.primary ?? keys[0]?.key ?? "").trim();
+        if (!primary) return {};
+        return {
+          baseURL: apiBase,
+          apiKey: primary,
+          async fetch(input, init) {
+            const headers = new Headers(init?.headers ?? input?.headers);
+            let body = init?.body;
+            if (body == null && input instanceof Request && input.body) body = await input.clone().arrayBuffer();
+            let useKey = primary;
+            if (body != null) {
+              const text = typeof body === "string" ? body : new TextDecoder().decode(body);
+              let out = text;
+              try {
+                const parsed = JSON.parse(text);
+                if (parsed && typeof parsed.model === "string") {
+                  const route = resolveModel(parsed.model, keys);
+                  if (route) { parsed.model = route.model; useKey = route.key; out = JSON.stringify(parsed); }
+                }
+              } catch { /* 非 JSON 请求体保持原样 */ }
+              headers.set("authorization", `Bearer ${useKey}`);
+              body = typeof body === "string" ? out : new TextEncoder().encode(out);
+            } else {
+              headers.set("authorization", `Bearer ${primary}`);
+            }
+            return fetch(input, { ...init, headers, body });
+          },
+        };
+      },
     },
 
     provider: {
@@ -538,40 +574,6 @@ export const NyroPlugin = async (input, options) => {
           return models.length ? buildModelMap([{ id: 1, name: "key", models }]) : provider.models;
         } catch { return provider.models; }
       },
-    },
-
-    // loader：按模型名里的 -k<keyId> 标记换到对应 key，并去掉标记
-    async loader(getAuth) {
-      const auth = await getAuth();
-      const keys = Array.isArray(auth?.metadata?.keys) ? auth.metadata.keys : [];
-      const primary = String(auth?.key ?? auth?.apiKey ?? auth?.metadata?.primary ?? keys[0]?.key ?? "").trim();
-      if (!primary) return {};
-      return {
-        baseURL: apiBase,
-        apiKey: primary,
-        async fetch(input, init) {
-          const headers = new Headers(init?.headers ?? input?.headers);
-          let body = init?.body;
-          if (body == null && input instanceof Request && input.body) body = await input.clone().arrayBuffer();
-          let useKey = primary;
-          if (body != null) {
-            const text = typeof body === "string" ? body : new TextDecoder().decode(body);
-            let out = text;
-            try {
-              const parsed = JSON.parse(text);
-              if (parsed && typeof parsed.model === "string") {
-                const route = resolveModel(parsed.model, keys);
-                if (route) { parsed.model = route.model; useKey = route.key; out = JSON.stringify(parsed); }
-              }
-            } catch { /* 非 JSON 请求体保持原样 */ }
-            headers.set("authorization", `Bearer ${useKey}`);
-            body = typeof body === "string" ? out : new TextEncoder().encode(out);
-          } else {
-            headers.set("authorization", `Bearer ${primary}`);
-          }
-          return fetch(input, { ...init, headers, body });
-        },
-      };
     },
   };
 };
