@@ -41,7 +41,7 @@ async function httpJson(url, { method = "GET", token, body, timeout = 15000 } = 
   const text = await res.text();
   let json = null;
   if (text) { try { json = JSON.parse(text); } catch { json = null; } }
-  return { ok: res.ok, status: res.status, json, text };
+  return { ok: res.ok, status: res.status, json, text, challenge: res.headers.get("cf-mitigated") === "challenge" };
 }
 
 function unwrap(json) {
@@ -279,16 +279,27 @@ function stripModelMark(text, raw) {
 
 // ---------------------------------------------------------------- 签到
 
+const CHECKIN_URL = `${DEFAULT_BASE}/checkin/`;
+const CHECKIN_ACTION = { id: "open-checkin", label: "打开 Nyro 签到页" };
+const CHECKIN_HELP = `请在 ${CHECKIN_URL} 登录对应账号，按官网提示完成验证和签到。`;
+
+function checkinError(r) {
+  const error = errText(r);
+  const marker = [r.json?.code, r.json?.error?.code, error].join(" ");
+  const captcha = r.challenge || /(?:^|[^a-z])(?:turnstile|captcha)(?:[^a-z]|$)|cf-chl-|人机验证|验证码|\bjust a moment\b/i.test(marker);
+  return { error, captcha };
+}
+
 async function checkinStatus(token) {
-  const r = await httpJson("https://sapi.nyro.lol/checkin/api/me", { token });
-  if (!r.ok) return { error: errText(r) };
-  return r.json ?? {};
+  const r = await httpJson(`${CHECKIN_URL}api/me`, { token });
+  if (!r.ok || r.challenge || !r.json || typeof r.json !== "object" || Array.isArray(r.json)) return checkinError(r);
+  return r.json;
 }
 
 async function doCheckin(token) {
-  const r = await httpJson("https://sapi.nyro.lol/checkin/api/checkin", { method: "POST", token });
-  if (!r.ok) return { error: errText(r) };
-  return r.json ?? {};
+  const r = await httpJson(`${CHECKIN_URL}api/checkin`, { method: "POST", token });
+  if (!r.ok || r.challenge || !r.json || typeof r.json !== "object" || Array.isArray(r.json)) return checkinError(r);
+  return r.json;
 }
 
 // ---------------------------------------------------------------- 插件主体
@@ -429,9 +440,10 @@ export const NyroPlugin = async (input, options) => {
 
       async usage(getAuth) {
         const auth = await getAuth();
+        const actions = auth && input?.magpie?.cardActions === true ? { actions: [CHECKIN_ACTION] } : {};
         if (!auth) return { windows: [] };
         let token = String(auth?.metadata?.accessToken ?? "").trim();
-        if (!token) return { windows: [] };
+        if (!token) return { windows: [], ...actions };
         let me = null;
         try { me = await currentUser(panelBase, token); } catch { me = null; }
         if (!me && auth?.metadata?.refreshToken) {
@@ -443,7 +455,7 @@ export const NyroPlugin = async (input, options) => {
         if (!me) {
           // the panel session is gone and could not be renewed: ask for a
           // fresh sign-in rather than silently showing nothing.
-          return { windows: [], error: "登录已过期，请重新登录", signIn: "expired" };
+          return { windows: [], error: "登录已过期，请重新登录", signIn: "expired", ...actions };
         }
         const windows = [];
         const balance = Number(me.balance ?? me.quota?.remaining ?? me.wallet?.balance);
@@ -451,9 +463,14 @@ export const NyroPlugin = async (input, options) => {
         if (Number.isFinite(balance)) windows.push({ name: "余额", display: `${balance.toFixed(2)} ${unit}`, aside: true });
         const concurrency = Number(me.concurrency);
         if (Number.isFinite(concurrency) && concurrency > 0) windows.push({ name: "并发上限", display: String(concurrency), aside: true });
-        const out = { plan: null, windows };
+        const out = { plan: null, windows, ...actions };
         if (Number.isFinite(balance)) out.balance = `${balance.toFixed(2)} ${unit}`;
         return out;
+      },
+
+      async action(_getAuth, _provider, { id } = {}) {
+        if (id !== CHECKIN_ACTION.id) throw new Error("未知 Nyro 操作");
+        return { url: CHECKIN_URL, message: "请在 Nyro 官网完成验证和签到。" };
       },
 
       // 每日签到：/checkin/api/me → /checkin/api/checkin
@@ -499,6 +516,7 @@ export const NyroPlugin = async (input, options) => {
         let status;
         try { status = await checkinStatus(token); }
         catch (err) { return { outcome: "failed", message: `无法访问签到接口：${String(err?.message ?? err)}` }; }
+        if (status.captcha) return { outcome: "captcha", message: CHECKIN_HELP };
         if (status.error) {
           if (/expired|过期|401|invalid token/i.test(String(status.error))) {
             return { outcome: "failed", message: `登录已过期，请重新登录（magpie plugin login ${PROVIDER}）` };
@@ -516,6 +534,7 @@ export const NyroPlugin = async (input, options) => {
         let claimed;
         try { claimed = await doCheckin(token); }
         catch (err) { return { outcome: "failed", message: `签到请求失败：${String(err?.message ?? err)}` }; }
+        if (claimed.captcha) return { outcome: "captcha", message: CHECKIN_HELP };
         if (claimed.error) {
           if (/已签|already/i.test(claimed.error)) return { outcome: "done", message: "今日已签到" };
           return { outcome: "failed", message: `签到失败：${claimed.error}` };
