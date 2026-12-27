@@ -7,7 +7,7 @@
 //             实际接口在 /checkin/api/*，是一个独立签到系统
 //
 // 这个插件做四件事：
-//   1. 邮箱 + 密码登录换面板 JWT（该站验证码全部关闭，可纯 HTTP 登录）
+//   1. 邮箱 + 密码登录换面板 JWT（是否出现验证码/官方验证由站点当时行为决定）
 //   2. 拉账号下所有 key：有 key 就全部复用，一把都没有才新建 magpie-1
 //   3. key 别名：把每把 key 的「名称」当作别名，模型名显示成
 //      「Nyro-<key名称>-<实际模型>」，模型 id 带 -k<keyId> 标记，
@@ -17,14 +17,137 @@
 // 签到调度由 magpie 负责（auth.checkin 钩子，每个北京日一次），插件只实现「怎么签」。
 
 import { limitFor, withWindows } from "./contexts.mjs";
+import {
+  CHECKIN_CARD_ACTION_ID,
+  CHECKIN_PAGE_URL,
+  checkinCardActions,
+  classifyCheckinResponse,
+  createNyroCheckin,
+  isManualVerificationError,
+  manualVerificationFromResponse,
+  requestRaw,
+  runCheckinCardAction,
+  supportsCardActions,
+} from "./nyro-checkin.mjs";
+import { clockText, createNyroUsage, parseMe, usdText } from "./nyro-usage.mjs";
 
 const PROVIDER = "nyro";
 const DEFAULT_BASE = "https://sapi.nyro.lol";
 const PREFIX = "Nyro"; // 模型显示名前缀：Nyro-别名-实际模型
 const KEY_MARK = /-k(\d+)$/; // 模型 id 里的 key 标记
+const TODAY_USAGE_ACTION_ID = "today-usage";
 
 // 兜底模型（未登录 / 动态拉取失败时用）
 const FALLBACK_MODELS = ["gpt-4o", "gpt-4o-mini", "claude-sonnet-4-20250514", "deepseek-chat"];
+
+// 只有官方默认站点才启用内置官方签到页/签到接口；其它 baseUrl 不向官方站点传身份。
+function isOfficialBase(baseUrl) {
+  try {
+    const u = new URL(baseUrl);
+    const official = new URL(DEFAULT_BASE);
+    return u.origin === official.origin && (u.pathname === "/" || u.pathname === "") &&
+      !u.search && !u.hash && !u.username && !u.password;
+  } catch { return false; }
+}
+
+function todayOk(today) {
+  return !!today && today.status === "ok" && typeof today.amount === "number" &&
+    Number.isFinite(today.amount) && today.amount >= 0;
+}
+
+// 与 nyro-usage 内部缓存键的账号标识保持同一规则（只用于缓存键，不参与请求）。
+function usageIdentity(parsed, fallback) {
+  if (parsed?.userId) return `id:${parsed.userId}`;
+  if (parsed?.email) return `email:${parsed.email.toLowerCase()}`;
+  const f = String(fallback ?? "").trim();
+  return f ? `account:${f.toLowerCase()}` : "";
+}
+
+function usageFailureReason(raw) {
+  const parts = String(raw ?? "").split(";").map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return "未获取到用量数据";
+  const describe = (part) => {
+    const idx = part.indexOf(":");
+    const ep = idx >= 0 ? part.slice(0, idx) : "";
+    const code = (idx >= 0 ? part.slice(idx + 1) : part).toLowerCase();
+    const label = ep === "usage_stats" ? "主接口" : ep === "dashboard_stats" ? "备用接口" : "";
+    if (code.startsWith("missing_")) return `${label || "接口"}未返回当日用量`;
+    if (code === "timeout") return `${label ? label + "请求超时" : "请求超时"}`;
+    if (code === "network") return `${label ? label + "网络连接失败" : "网络连接失败"}`;
+    if (code === "aborted") return `${label ? label + "请求已取消" : "请求已取消"}`;
+    if (code === "api_error") return `${label || "接口"}返回业务错误`;
+    if (code.startsWith("http_")) {
+      const status = code.slice(5);
+      if (status === "429") return `${label || "接口"}被限流（HTTP 429）`;
+      if (status === "401" || status === "403") return `${label || "接口"}拒绝访问（HTTP ${status}）`;
+      if (status.startsWith("5")) return `${label || "接口"}暂时不可用（HTTP ${status}）`;
+      return `${label || "接口"}请求失败（HTTP ${status}）`;
+    }
+    if (code === "no_token") return "未登录";
+    if (code === "no_endpoint") return "未配置用量接口";
+    if (code === "bad_clock") return "读取时间异常";
+    if (code.includes("negative")) return `${label || "接口"}返回异常金额`;
+    return label ? `${label}未获取到数据` : "未获取到用量数据";
+  };
+  const out = [];
+  for (const p of parts) {
+    const d = describe(p);
+    if (d && !out.includes(d)) out.push(d);
+  }
+  return out.slice(0, 3).join("；") || "未获取到用量数据";
+}
+
+// 用量明细按钮点击后由宿主在页面底部状态条短暂显示的真实详情（宿主截断到 300 字）。
+// 普通网络/字段缺失只提示稍后重试，不引导验证或签到；非官方站点也不会指向官方页面。
+function usageDetailMessage(today) {
+  const rec = today && typeof today === "object" ? today : {};
+  const tz = typeof rec.timeZone === "string" && rec.timeZone ? rec.timeZone : "";
+  const date = typeof rec.date === "string" && rec.date ? rec.date : "今日";
+  const fetchedMs = Date.parse(String(rec.fetchedAt ?? ""));
+  const readAt = Number.isFinite(fetchedMs) ? clockText(fetchedMs, tz) : "";
+  const fromStats = rec.source === "usage_stats";
+  const fromDash = rec.source === "dashboard_stats";
+  const sourceText = fromStats
+    ? "Nyro 用量统计（/usage/stats）"
+    : fromDash
+      ? "Nyro 用量概览（/usage/dashboard/stats，服务器时区）"
+      : "";
+  let basis;
+  if (fromStats) {
+    basis = tz ? `${tz} 当天 00:00–24:00` : "服务器默认时区（未能检测本机时区）";
+  } else if (fromDash) {
+    basis = `服务器时区当天（非本机${tz ? ` ${tz}` : ""}），请求日 ${date} 可能不一致`;
+  } else {
+    basis = tz ? `已按 ${tz} 查询 ${date} 当天` : `已查询 ${date} 前后（未能检测本机时区）`;
+  }
+  let text;
+  if (todayOk(rec)) {
+    const cacheNote = rec.cached ? "（缓存）" : "";
+    text = `今日已用 ${usdText(rec.amount)}（${date}）。来源：${sourceText}；时区：${basis}；读取于 ${readAt || "刚刚"}${cacheNote}。`;
+  } else {
+    text = `今日已用暂不可用（${date}）。来源：Nyro 用量统计与概览接口未取到数据；原因：${usageFailureReason(rec.reason)}；时区：${basis}。请稍后刷新卡片重试。`;
+  }
+  return text.length <= 300 ? text : text.slice(0, 300);
+}
+
+function makeTodayAction(labelZh, labelEn) {
+  const zh = labelZh.slice(0, 40);
+  return { id: TODAY_USAGE_ACTION_ID, label: zh, labels: { zh, en: labelEn.slice(0, 40) } };
+}
+
+function healthyTodayAction(today, concurrency) {
+  const ok = todayOk(today);
+  const amountText = ok ? usdText(today.amount) : "不可用";
+  const count = Number.isFinite(concurrency) && concurrency > 0 ? Math.trunc(concurrency) : null;
+  return makeTodayAction(
+    `今日已用 ${amountText}${count ? ` · 并发 ${count}` : ""}`,
+    `Today ${ok ? amountText : "unavailable"}${count ? ` · Concurrency ${count}` : ""}`,
+  );
+}
+
+function unavailableTodayAction() {
+  return makeTodayAction("今日已用 不可用 · 查看详情", "Today unavailable · Details");
+}
 
 // ---------------------------------------------------------------- HTTP
 
@@ -296,6 +419,13 @@ async function doCheckin(token) {
 export const NyroPlugin = async (input, options) => {
   const baseUrl = String(options?.baseUrl ?? DEFAULT_BASE).replace(/\/+$/, "");
   const panelBase = `${baseUrl}/api/v1`;
+  const isOfficial = isOfficialBase(baseUrl);
+  const cardActionsSupported = supportsCardActions(input);
+  // 现代宿主走 todayUsage + parseMe（不读写插件采样文件）；旧宿主走 readUsage 文本降级。
+  const usageReader = createNyroUsage({
+    panelBase,
+    timeZone: options?.usageTimeZone ?? options?.timeZone,
+  });
   // 插件选项的默认上下文（magpie 的用户设置在 models 钩子里经 provider 读，优先级更高）
   const limits = {
     contextWindow: options?.contextWindow,
@@ -351,17 +481,125 @@ export const NyroPlugin = async (input, options) => {
     } catch { return true; }
   };
 
+  // 保留原始响应（响应头/正文类型）来判断 Cloudflare 挑战，绝不把挑战误报成过期。
+  const fetchMeResult = async (token) => {
+    let res;
+    try { res = await requestRaw(`${panelBase}/auth/me`, { token }); }
+    catch (err) { return { kind: "transient", reason: `network:${String(err?.message ?? err).slice(0, 60)}` }; }
+    const klass = classifyCheckinResponse(res);
+    if (klass.challenge) return { kind: "challenge", klass };
+    if (!res.ok) {
+      return { kind: res.status === 401 || res.status === 403 ? "auth" : "transient", status: res.status, reason: `http_${res.status}` };
+    }
+    const data = unwrap(res.json);
+    if (data && typeof data === "object" && !Array.isArray(data)) return { kind: "ok", me: data };
+    return { kind: "transient", status: res.status, reason: `invalid_response:${klass.contentType || "unknown"}` };
+  };
+
+  const refreshRawResult = async (refreshToken) => {
+    let res;
+    try {
+      res = await requestRaw(`${panelBase}/auth/refresh`, { method: "POST", body: { refresh_token: refreshToken } });
+    } catch (err) {
+      return { kind: "transient", reason: `network:${String(err?.message ?? err).slice(0, 60)}` };
+    }
+    const klass = classifyCheckinResponse(res);
+    if (klass.challenge) return { kind: "challenge", klass, res };
+    if (!res.ok) {
+      if (res.status === 400 || res.status === 401 || res.status === 403) return { kind: "rejected", status: res.status };
+      return { kind: "transient", status: res.status, reason: `http_${res.status}` };
+    }
+    const data = unwrap(res.json);
+    if (data && typeof data === "object" && !Array.isArray(data) && data.access_token) return { kind: "ok", data, res };
+    return { kind: "transient", status: res.status, reason: "refresh_no_token" };
+  };
+
   const ensureFreshPanelAuth = async (auth) => {
     const md = auth?.metadata ?? {};
     const access = String(md.accessToken ?? auth?.access ?? auth?.accessToken ?? "").trim();
     const refresh = String(md.refreshToken ?? "").trim();
     if (!access || !refresh || !isPanelTokenExpired(access)) return auth;
-    const next = await refreshSession(panelBase, refresh);
-    if (!next?.access_token) return auth;
+    const rr = await refreshRawResult(refresh);
+    if (rr.kind === "challenge") throw manualVerificationFromResponse(rr.res, "refresh");
+    if (rr.kind !== "ok") return auth;
+    const next = rr.data;
     await persistRefreshed(auth, next);
     return { ...auth, metadata: { ...md,
       accessToken: next.access_token,
       refreshToken: next.refresh_token || refresh } };
+  };
+
+  // 签到控制器单例：保留人工打开冷却状态；确保续期并把新令牌写回，挑战时转人工入口。
+  const manualCheckinCooldown = Number(options?.manualCheckinCooldownMs);
+  const checkinController = createNyroCheckin({
+    http: (url, opts) => requestRaw(url, opts),
+    ensureAuth: ensureFreshPanelAuth,
+    host: input,
+    autoOpen: options?.manualCheckinOpen !== false,
+    cooldownMs: Number.isFinite(manualCheckinCooldown) && manualCheckinCooldown >= 0 ? manualCheckinCooldown : undefined,
+    ...(options?.manualCheckinOpener ? { opener: options.manualCheckinOpener } : {}),
+  });
+
+  const expiredUsageCard = () => ({ windows: [], error: "登录已过期，请重新登录", signIn: "expired" });
+
+  const usageUserOf = (auth, parsed) => {
+    const fromMe = parsed?.user ? String(parsed.user) : "";
+    if (fromMe) return fromMe;
+    const raw = auth?.accountId ?? auth?.metadata?.email ?? auth?.metadata?.userId;
+    return raw === undefined || raw === null ? "" : String(raw);
+  };
+
+  const manualUsageCard = (auth) => {
+    const guide = isOfficial
+      ? `请用浏览器打开 ${CHECKIN_PAGE_URL} 完成验证后刷新卡片`
+      : "请在浏览器打开你配置的站点完成验证后刷新卡片";
+    const out = {
+      windows: [
+        { name: "今日已用", display: "不可用（需要人工验证）", aside: true },
+        { name: "余额", display: "暂不可用（需要人工验证）", aside: true },
+        { name: "人工验证", display: guide, aside: true },
+      ],
+    };
+    const user = usageUserOf(auth, null);
+    if (user) out.user = user;
+    if (cardActionsSupported) {
+      out.actions = [];
+      if (isOfficial) out.actions.push(...checkinCardActions(input));
+      out.actions.push(unavailableTodayAction());
+    }
+    return out;
+  };
+
+  const transientUsageCard = (auth) => {
+    const out = {
+      windows: [
+        { name: "今日已用", display: "不可用（读取失败）", aside: true },
+        { name: "余额", display: "暂不可用（读取失败）", aside: true },
+        { name: "说明", display: "暂时读不到账号信息，请稍后刷新重试；账号不一定过期", aside: true },
+      ],
+    };
+    const user = usageUserOf(auth, null);
+    if (user) out.user = user;
+    if (cardActionsSupported) {
+      out.actions = [];
+      if (isOfficial) out.actions.push(...checkinCardActions(input));
+      out.actions.push(unavailableTodayAction());
+    }
+    return out;
+  };
+
+  // 最终输出一律去掉 nyro-usage 的 plan（不使用动态 plan，不改写账号状态）。
+  const oldHostUsageCard = (card) => {
+    const out = { ...card };
+    delete out.plan;
+    if (Array.isArray(out.windows)) {
+      out.windows = [...out.windows, {
+        name: "说明",
+        display: "当前版本无卡片按钮，以上为文字统计，非原生余额曲线",
+        aside: true,
+      }];
+    }
+    return out;
   };
   const apiBase = `${baseUrl}/v1`;
 
@@ -432,28 +670,67 @@ export const NyroPlugin = async (input, options) => {
         if (!auth) return { windows: [] };
         let token = String(auth?.metadata?.accessToken ?? "").trim();
         if (!token) return { windows: [] };
-        let me = null;
-        try { me = await currentUser(panelBase, token); } catch { me = null; }
-        if (!me && auth?.metadata?.refreshToken) {
-          try {
-            const next = await refreshSession(panelBase, auth.metadata.refreshToken);
-            if (next?.access_token) { token = next.access_token; me = await currentUser(panelBase, token); await persistRefreshed(auth, next); }
-          } catch { me = null; }
+        const modern = cardActionsSupported;
+        const refreshToken = String(auth?.metadata?.refreshToken ?? "").trim();
+
+        let meRes = await fetchMeResult(token);
+        if (meRes.kind === "challenge") return manualUsageCard(auth);
+
+        if (meRes.kind !== "ok" && refreshToken) {
+          const rr = await refreshRawResult(refreshToken);
+          if (rr.kind === "challenge") return manualUsageCard(auth);
+          if (rr.kind === "ok") {
+            token = String(rr.data.access_token);
+            await persistRefreshed(auth, rr.data);
+            meRes = await fetchMeResult(token);
+            if (meRes.kind === "challenge") return manualUsageCard(auth);
+            if (meRes.kind === "auth") return expiredUsageCard();
+          } else if (rr.kind === "rejected") {
+            // 只有 /auth/me 明确 401/403 且续期被拒，才判定为真正过期。
+            if (meRes.kind === "auth") return expiredUsageCard();
+            return transientUsageCard(auth);
+          } else {
+            // 续期网络/5xx 异常：不误报过期；/auth/me 是 401 时也不能断定。
+            return transientUsageCard(auth);
+          }
+        } else if (meRes.kind !== "ok" && !refreshToken) {
+          if (meRes.kind === "auth") return expiredUsageCard();
         }
-        if (!me) {
-          // the panel session is gone and could not be renewed: ask for a
-          // fresh sign-in rather than silently showing nothing.
-          return { windows: [], error: "登录已过期，请重新登录", signIn: "expired" };
+
+        if (meRes.kind !== "ok") {
+          return transientUsageCard(auth);
         }
-        const windows = [];
-        const balance = Number(me.balance ?? me.quota?.remaining ?? me.wallet?.balance);
-        const unit = String(me.unit ?? me.quota?.unit ?? "USD");
-        if (Number.isFinite(balance)) windows.push({ name: "余额", display: `${balance.toFixed(2)} ${unit}`, aside: true });
-        const concurrency = Number(me.concurrency);
-        if (Number.isFinite(concurrency) && concurrency > 0) windows.push({ name: "并发上限", display: String(concurrency), aside: true });
-        const out = { plan: null, windows };
-        if (Number.isFinite(balance)) out.balance = `${balance.toFixed(2)} ${unit}`;
-        return out;
+
+        const me = meRes.me;
+        const parsed = parseMe(me);
+        if (modern) {
+          // 原生余额走势：顶层 balance + 空 windows；今日已用/并发走卡片操作按钮。
+          const identity = usageIdentity(parsed, auth?.accountId ?? auth?.metadata?.email ?? auth?.metadata?.userId ?? "");
+          const today = await usageReader.todayUsage({ token, accountId: identity });
+          const actions = [];
+          if (isOfficial) actions.push(...checkinCardActions(input));
+          actions.push(healthyTodayAction(today, parsed.concurrency));
+          const out = { windows: [], actions };
+          const user = usageUserOf(auth, parsed);
+          if (user) out.user = user;
+          if (parsed.balance !== null) {
+            out.kind = "balance";
+            out.balance = `${parsed.balance.toFixed(2)} ${parsed.unit}`;
+          } else {
+            // 无权威余额时不伪造 0 / balance；改用可读文字行，避免卡片在旧样式面板里被当成“无数据”隐藏按钮。
+            out.windows.push({ name: "今日已用", display: todayOk(today) ? usdText(today.amount) : "不可用", aside: true });
+            if (parsed.concurrency) out.windows.push({ name: "并发上限", display: String(parsed.concurrency), aside: true });
+            out.windows.push({ name: "说明", display: "暂未读取到余额，无法记录余额走势", aside: true });
+          }
+          return out;
+        }
+        // 旧宿主没有卡片操作：保留可见的文本降级（今日已用/插件文本走势/并发），并去掉 plan。
+        const card = await usageReader.readUsage({
+          me,
+          token,
+          accountId: auth?.accountId ?? auth?.metadata?.email ?? parsed.user ?? "",
+        });
+        return oldHostUsageCard(card);
       },
 
       // 每日签到：/checkin/api/me → /checkin/api/checkin
@@ -468,18 +745,14 @@ export const NyroPlugin = async (input, options) => {
           return e;
         };
         if (!refreshToken) throw signInExpired();
-        const r = await httpJson(`${panelBase}/auth/refresh`, {
-          method: "POST",
-          body: { refresh_token: refreshToken },
-        });
-        if (!r.ok) {
-          // 400/401/403: the refresh token itself is spent -> ask to sign in
-          // again. Anything else (network, 5xx) is transient: leave it alone.
-          if (r.status === 400 || r.status === 401 || r.status === 403) throw signInExpired();
-          return {};
-        }
-        const data = unwrap(r.json) ?? {};
-        if (!data.access_token) return {};
+        const rr = await refreshRawResult(refreshToken);
+        // Cloudflare 挑战不是账号过期：当作暂时读不到，保留原登录态。
+        if (rr.kind === "challenge") return {};
+        // 400/401/403（非挑战）: the refresh token itself is spent -> ask to sign in
+        // again. Anything else (network, 5xx) is transient: leave it alone.
+        if (rr.kind === "rejected") throw signInExpired();
+        if (rr.kind !== "ok") return {};
+        const data = rr.data;
         return {
           ...stored,
           metadata: {
@@ -491,41 +764,52 @@ export const NyroPlugin = async (input, options) => {
       },
 
       async checkin(getAuth) {
-        let auth = await getAuth();
-        try { auth = (await ensureFreshPanelAuth(auth)) || auth; } catch {}
-        const token = String(auth?.metadata?.accessToken ?? auth?.access ?? auth?.accessToken ?? "").trim();
-        if (!token) return { outcome: "failed", message: "未登录，无法签到（先 magpie plugin login nyro）" };
+        if (!isOfficial) {
+          return {
+            outcome: "inactive",
+            message: "当前配置了非官方 baseUrl，未启用内置官方签到，也不会向官方站点发送账号信息。",
+          };
+        }
+        return checkinController.run(getAuth);
+      },
 
-        let status;
-        try { status = await checkinStatus(token); }
-        catch (err) { return { outcome: "failed", message: `无法访问签到接口：${String(err?.message ?? err)}` }; }
-        if (status.error) {
-          if (/expired|过期|401|invalid token/i.test(String(status.error))) {
-            return { outcome: "failed", message: `登录已过期，请重新登录（magpie plugin login ${PROVIDER}）` };
+      // 卡片按钮（仅在用户点击时由宿主调用；不自动运行、不改账号或付款）。
+      async action(getAuth, provider, request = {}) {
+        const id = request?.id;
+        if (id === CHECKIN_CARD_ACTION_ID) {
+          if (!isOfficial) {
+            return { message: "当前配置了非官方 baseUrl，未启用官方签到页入口。" };
           }
-          return { outcome: "failed", message: `读取签到状态失败：${status.error}` };
+          return runCheckinCardAction(id);
         }
-
-        if (status.checkedIn === true || status.checked_in === true) {
-          return { outcome: "done", message: "今日已签到" };
+        if (id === TODAY_USAGE_ACTION_ID) {
+          try {
+            let auth = await getAuth();
+            if (!auth) return { message: "未登录 NyroAPI，无法读取今日用量明细。" };
+            try {
+              auth = (await ensureFreshPanelAuth(auth)) || auth;
+            } catch (err) {
+              if (isManualVerificationError(err)) {
+                return {
+                  message: isOfficial
+                    ? "需要先在官方签到页完成验证，请点「打开签到页」完成后重试。"
+                    : "站点验证拦截了用量查询，请在浏览器完成验证后重试。",
+                };
+              }
+            }
+            const token = String(auth?.metadata?.accessToken ?? auth?.access ?? auth?.accessToken ?? "").trim();
+            if (!token) return { message: "当前登录方式无法读取今日用量明细。" };
+            const identity = usageIdentity(
+              { userId: auth?.metadata?.userId, email: auth?.metadata?.email },
+              auth?.accountId ?? "",
+            );
+            const today = await usageReader.todayUsage({ token, accountId: identity, signal: request?.signal });
+            return { message: usageDetailMessage(today) };
+          } catch (err) {
+            return { message: "读取今日用量明细失败，请稍后重试。" };
+          }
         }
-        if (status.eligibility && status.eligibility.enabled && !status.eligibility.eligible) {
-          return { outcome: "ineligible", message: status.eligibility.error || "签到门槛未达标" };
-        }
-
-        let claimed;
-        try { claimed = await doCheckin(token); }
-        catch (err) { return { outcome: "failed", message: `签到请求失败：${String(err?.message ?? err)}` }; }
-        if (claimed.error) {
-          if (/已签|already/i.test(claimed.error)) return { outcome: "done", message: "今日已签到" };
-          return { outcome: "failed", message: `签到失败：${claimed.error}` };
-        }
-        const amount = Number(claimed?.entry?.amount ?? claimed?.amount);
-        return {
-          outcome: "claimed",
-          ...(Number.isFinite(amount) ? { credit: amount } : {}),
-          message: `签到成功${Number.isFinite(amount) ? `，获得 $${amount.toFixed(2)} 额度` : ""}`,
-        };
+        throw new Error(`unknown action: ${String(id)}`);
       },
 
       // loader：宿主只认 auth.loader。放在插件顶层会被忽略，请求体里的别名就
@@ -598,4 +882,5 @@ export const _internal = {
   PROVIDER, DEFAULT_BASE, PREFIX, httpJson, unwrap, login, refreshSession, currentUser,
   listAllKeys, keyUsable, keyString, listModels, collectKeys, mapLimit,
   modelEntry, aliasOf, buildModelMap, resolveModel, modelInBody, stripModelMark, checkinStatus, doCheckin,
+  TODAY_USAGE_ACTION_ID, isOfficialBase, usageDetailMessage,
 };

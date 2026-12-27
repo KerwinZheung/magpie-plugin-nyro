@@ -1,12 +1,14 @@
 {
   "name": "magpie-plugin-nyro",
-  "version": "0.2.1",
-  "description": "magpie provider plugin: NyroAPI (sapi.nyro.lol) OpenAI 兼容网关，邮箱密码登录、自动识别 key、分组别名、每日签到",
+  "version": "0.3.0",
+  "description": "magpie provider plugin: NyroAPI (sapi.nyro.lol) OpenAI 兼容网关，邮箱密码登录、自动识别 key、分组别名、每日签到（Cloudflare 人工验证入口）、余额走势与今日已用",
   "type": "module",
   "main": "./index.mjs",
   "files": [
     "index.mjs",
     "contexts.mjs",
+    "nyro-checkin.mjs",
+    "nyro-usage.mjs",
     "README.md",
     "LICENSE",
     "icon.svg"
@@ -32,8 +34,8 @@
     "icon": "https://raw.githubusercontent.com/KerwinZheung/magpie-plugin-nyro/main/icon.svg",
     "name": "NyroAPI",
     "summary": {
-      "en": "NyroAPI (sapi.nyro.lol) OpenAI-compatible gateway: sign-in, auto key discovery, group aliases and daily check-in.",
-      "zh": "NyroAPI（sapi.nyro.lol）OpenAI 兼容网关：账号登录、自动识别 key、分组别名、每日签到。"
+      "en": "NyroAPI (sapi.nyro.lol) OpenAI-compatible gateway: sign-in, auto key discovery, group aliases, daily check-in with manual verification entry, balance trend and today's spend.",
+      "zh": "NyroAPI（sapi.nyro.lol）OpenAI 兼容网关：账号登录、自动识别 key、分组别名、每日签到（Cloudflare 人工验证入口）、余额走势与今日已用。"
     },
     "maxConcurrency": 4,
     "options": {}
