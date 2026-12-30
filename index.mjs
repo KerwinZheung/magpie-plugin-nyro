@@ -281,24 +281,30 @@ function stripModelMark(text, raw) {
 
 const CHECKIN_URL = `${DEFAULT_BASE}/checkin/`;
 const CHECKIN_ACTION = { id: "open-checkin", label: "打开 Nyro 签到页" };
-const CHECKIN_HELP = `请在 ${CHECKIN_URL} 登录对应账号，按官网提示完成验证和签到。`;
+const CHECKIN_HELP = `Nyro 要求 Cloudflare 人工验证。请打开 ${CHECKIN_URL}，由你本人完成验证并签到；完成后如需更新 Magpie 记录，请手动重新签到。插件不会伪装点击或自动重试验证。`;
 
 function checkinError(r) {
   const error = errText(r);
   const marker = [r.json?.code, r.json?.error?.code, error].join(" ");
-  const captcha = r.challenge || /(?:^|[^a-z])(?:turnstile|captcha)(?:[^a-z]|$)|cf-chl-|人机验证|验证码|\bjust a moment\b/i.test(marker);
+  const captcha = r.challenge || /(?:^|[^a-z])(?:turnstile|captcha)(?:[^a-z]|$)|cf-chl-|cloudflare.{0,40}(?:verification|verify|验证)|(?:验证|verification).{0,40}cloudflare|人机验证|验证码|\bjust a moment\b/i.test(marker);
   return { error, captcha };
+}
+
+function hasCheckinChallenge(r) {
+  return checkinError(r).captcha;
 }
 
 async function checkinStatus(token) {
   const r = await httpJson(`${CHECKIN_URL}api/me`, { token });
   if (!r.ok || r.challenge || !r.json || typeof r.json !== "object" || Array.isArray(r.json)) return checkinError(r);
+  if (hasCheckinChallenge(r)) return checkinError(r);
   return r.json;
 }
 
 async function doCheckin(token) {
   const r = await httpJson(`${CHECKIN_URL}api/checkin`, { method: "POST", token });
   if (!r.ok || r.challenge || !r.json || typeof r.json !== "object" || Array.isArray(r.json)) return checkinError(r);
+  if (hasCheckinChallenge(r)) return checkinError(r);
   return r.json;
 }
 
